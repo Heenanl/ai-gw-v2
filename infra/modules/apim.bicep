@@ -26,6 +26,12 @@ param appInsightsInstrumentationKey string
 @description('Application Insights resource ID')
 param appInsightsId string
 
+@description('Caller authentication: entra (JWT with app roles) or apikey (APIM subscription key)')
+@allowed(['entra', 'apikey'])
+param authMode string = 'entra'
+
+var subscriptionRequired = authMode == 'apikey'
+
 // API Management Service
 resource apimService 'Microsoft.ApiManagement/service@2023-09-01-preview' = {
   name: apimName
@@ -56,7 +62,7 @@ resource azureOpenAIApi 'Microsoft.ApiManagement/service/apis@2023-09-01-preview
     description: 'Azure OpenAI native API format'
     path: 'openai'
     protocols: ['https']
-    subscriptionRequired: false
+    subscriptionRequired: subscriptionRequired
     subscriptionKeyParameterNames: {
       header: 'api-key'
       query: 'api-key'
@@ -77,7 +83,7 @@ resource openAIv1Api 'Microsoft.ApiManagement/service/apis@2023-09-01-preview' =
     description: 'OpenAI v1 compatible API format'
     path: 'v1'
     protocols: ['https']
-    subscriptionRequired: false
+    subscriptionRequired: subscriptionRequired
     subscriptionKeyParameterNames: {
       header: 'api-key'
       query: 'api-key'
@@ -86,6 +92,17 @@ resource openAIv1Api 'Microsoft.ApiManagement/service/apis@2023-09-01-preview' =
     format: 'openapi+json'
     value: loadTextContent('../../openapi/openai-v1.json')
     serviceUrl: 'https://placeholder.openai.azure.com'
+  }
+}
+
+// Subscription whose keys callers send in the api-key header (apikey auth mode only)
+resource apiKeySubscription 'Microsoft.ApiManagement/service/subscriptions@2023-09-01-preview' = if (subscriptionRequired) {
+  parent: apimService
+  name: 'ai-gateway-apikey'
+  properties: {
+    displayName: 'AI Gateway API key'
+    scope: '/apis'
+    state: 'active'
   }
 }
 
@@ -153,3 +170,6 @@ output azureOpenAIApiId string = azureOpenAIApi.id
 
 @description('The OpenAI v1 API ID')
 output openAIv1ApiId string = openAIv1Api.id
+
+@description('Name of the API key subscription (empty unless authMode is apikey)')
+output apiKeySubscriptionName string = subscriptionRequired ? apiKeySubscription.name : ''

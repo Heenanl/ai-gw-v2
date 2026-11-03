@@ -13,6 +13,9 @@
 .PARAMETER SubscriptionId
     Azure subscription ID (optional - uses current subscription if not provided)
 
+.PARAMETER ResourceGroup
+    Resource group to deploy to (optional - overrides resourcegroup.config.json)
+
 .PARAMETER WhatIf
     Run deployment in validation mode without making changes
 
@@ -24,6 +27,9 @@
 
 .EXAMPLE
     .\deploy.ps1 -WhatIf
+
+.EXAMPLE
+    .\deploy.ps1 -Environment sandbox -ResourceGroup my-resource-group
 #>
 
 param(
@@ -32,6 +38,9 @@ param(
     
     [Parameter()]
     [string]$SubscriptionId,
+
+    [Parameter()]
+    [string]$ResourceGroup,
     
     [Parameter()]
     [switch]$WhatIf
@@ -69,7 +78,7 @@ Write-Host ""
 # Read resource group configuration
 Write-Host "Reading resource group configuration..." -ForegroundColor Yellow
 $rgConfig = Get-Content $ResourceGroupConfigPath -Raw | ConvertFrom-Json
-$resourceGroupName = $rgConfig.resourceGroupNames[0]
+$resourceGroupName = if ($ResourceGroup) { $ResourceGroup } else { $rgConfig.resourceGroupNames[0] }
 $tags = $rgConfig.tags
 
 Write-Host "Resource Group: $resourceGroupName" -ForegroundColor White

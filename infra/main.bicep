@@ -28,6 +28,10 @@ param openAILocations array
 @description('Tags to apply to all resources')
 param tags object = {}
 
+@description('Caller authentication: entra (JWT with per-deployment app roles) or apikey (APIM subscription key)')
+@allowed(['entra', 'apikey'])
+param authMode string = 'entra'
+
 // Variables
 var namingPrefix = '${environment}-${suffix}'
 var apimName = 'apim-${namingPrefix}-${uniqueId}'
@@ -103,6 +107,7 @@ module apim 'modules/apim.bicep' = {
     managedIdentityId: managedIdentity.id
     appInsightsInstrumentationKey: appInsights.outputs.instrumentationKey
     appInsightsId: appInsights.outputs.appInsightsId
+    authMode: authMode
   }
 }
 
@@ -201,6 +206,12 @@ module apimConfig 'modules/apim-config.bicep' = {
         value: 'api://fa574d59-83f3-46ad-9e6a-9dc8ab830ff7'  // App ID URI from step 2
         secret: false
       }
+      {
+        name: 'auth-mode'
+        displayName: 'auth-mode'
+        value: authMode
+        secret: false
+      }
     ]
   }
 }
@@ -236,6 +247,9 @@ output apimGatewayUrl string = apim.outputs.apimGatewayUrl
 
 @description('APIM Service Name')
 output apimName string = apim.outputs.apimName
+
+@description('APIM subscription holding the API keys (empty unless authMode is apikey)')
+output apiKeySubscriptionName string = apim.outputs.apiKeySubscriptionName
 
 @description('Log Analytics Workspace Resource ID')
 output logAnalyticsWorkspaceId string = logAnalytics.outputs.workspaceResourceId

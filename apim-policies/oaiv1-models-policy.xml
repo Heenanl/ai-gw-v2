@@ -1,10 +1,15 @@
 <policies>
     <inbound>
-        <validate-azure-ad-token tenant-id="{{aad-tenant}}" output-token-variable-name="jwt">
-            <audiences>
-                <audience>{{apim-audience}}</audience>
-            </audiences>
-        </validate-azure-ad-token>
+        <!-- Subscription key (auth-mode=apikey) lists every configured model; Entra ID JWT lists the caller's app roles -->
+        <choose>
+            <when condition="@(&quot;{{auth-mode}}&quot; != &quot;apikey&quot;)">
+                <validate-azure-ad-token tenant-id="{{aad-tenant}}" output-token-variable-name="jwt">
+                    <audiences>
+                        <audience>{{apim-audience}}</audience>
+                    </audiences>
+                </validate-azure-ad-token>
+            </when>
+        </choose>
 
         <return-response>
             <set-status code="@{
@@ -15,7 +20,7 @@
                 }
 
                 var configuredModels = JArray.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(&quot;__MODEL_NAMES_BASE64__&quot;)));
-                var roles = ((Jwt)context.Variables[&quot;jwt&quot;]).Claims
+                var roles = &quot;{{auth-mode}}&quot; == &quot;apikey&quot; ? configuredModels.Values&lt;string&gt;().ToArray() : ((Jwt)context.Variables[&quot;jwt&quot;]).Claims
                     .GetValueOrDefault(&quot;roles&quot;, &quot;&quot;)
                     .Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
                 return configuredModels.Values&lt;string&gt;().Any(model =>
@@ -31,7 +36,7 @@
                 }
 
                 var configuredModels = JArray.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(&quot;__MODEL_NAMES_BASE64__&quot;)));
-                var roles = ((Jwt)context.Variables[&quot;jwt&quot;]).Claims
+                var roles = &quot;{{auth-mode}}&quot; == &quot;apikey&quot; ? configuredModels.Values&lt;string&gt;().ToArray() : ((Jwt)context.Variables[&quot;jwt&quot;]).Claims
                     .GetValueOrDefault(&quot;roles&quot;, &quot;&quot;)
                     .Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
                 return configuredModels.Values&lt;string&gt;().Any(model =>
@@ -45,7 +50,7 @@
             </set-header>
             <set-body>@{
                 var configuredModels = JArray.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(&quot;__MODEL_NAMES_BASE64__&quot;)));
-                var roles = ((Jwt)context.Variables[&quot;jwt&quot;]).Claims
+                var roles = &quot;{{auth-mode}}&quot; == &quot;apikey&quot; ? configuredModels.Values&lt;string&gt;().ToArray() : ((Jwt)context.Variables[&quot;jwt&quot;]).Claims
                     .GetValueOrDefault(&quot;roles&quot;, &quot;&quot;)
                     .Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
                 var authorizedModels = configuredModels.Values&lt;string&gt;()
