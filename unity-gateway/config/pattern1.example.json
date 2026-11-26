@@ -1,0 +1,196 @@
+{
+  "_comment": "Copy to pattern1.json and fill in. Keys starting with '_' are ignored. No secrets here: the service principal secret and APIM keys are exported as environment variables by 'pattern1.py sp --new-secret' and 'pattern1.py key'.",
+  "azure": {
+    "subscription_id": "<azure-subscription-id or empty for the current az account>",
+    "resource_group": "<resource-group-of-the-existing-apim>",
+    "apim_name": "<existing-apim-name>",
+    "logger_name": "<existing-apim-application-insights-logger-name, or empty>",
+    "log_analytics_workspace_id": "<log-analytics-workspace-guid, optional, for 'pattern1.py apim-logs'>"
+  },
+  "databricks": {
+    "host": "https://<your-workspace>.azuredatabricks.net",
+    "profile": "<databricks-cli-profile-with-admin-rights>",
+    "catalog": "<catalog>",
+    "schema": "<schema>"
+  },
+  "network": {
+    "_comment": "Optional. 'static-egress' moves APIM to a v2 SKU with VNet integration behind a NAT gateway so all its outbound calls use one static IP; 'allow-egress-ip' adds that IP to the named workspace IP access list. With Private Link to the workspace front end you do not need this.",
+    "apim_sku": "StandardV2",
+    "vnet_address_prefix": "10.42.0.0/24",
+    "subnet_prefix": "10.42.0.0/27",
+    "workspace_ip_access_list": "<label-of-an-ALLOW-ip-access-list>"
+  },
+  "service_principal": {
+    "_comment": "Identity APIM uses to call Unity Gateway (OAuth M2M). Option B in the ABN deck: one service principal per consuming app gives per-app grants; one shared principal (this default) attributes per app only through request tags.",
+    "display_name": "apim-unity-gateway",
+    "application_id": "",
+    "secret_lifetime_days": 90,
+    "client_secret_env": "UG_SP_CLIENT_SECRET"
+  },
+  "apim": {
+    "_auth_comment": "auth_mode: 'key' = apps send an APIM subscription key and APIM calls Unity Gateway as ONE service principal (Unity Gateway sees one identity; per-app attribution via request tags only). 'entra-passthrough' = apps send an Entra ID token for Azure Databricks (audience 2ff814a6-3304-4ab8-85cb-cd0e6f879c1d); APIM validates it and forwards it unchanged, so Unity Gateway sees the real user or app (per-user/per-app grants, limits, usage). Passthrough needs an Azure Databricks workspace and the users/apps must exist in it.",
+    "auth_mode": "key",
+    "resource_prefix": "ug",
+    "_entra_comment": "entra-passthrough only. Each consumer lists entra_client_ids: the client app IDs (azp/appid claim) mapped to it; 'azure-cli' = users signing in with az; '$entra_daemon' = the test app from 'pattern1.py entra-daemon'.",
+    "entra": {
+      "tenant_id": "<entra-tenant-id>",
+      "daemon_display_name": "ug-p1-test-daemon",
+      "daemon_secret_days": 7,
+      "daemon_entitlement": "workspace-consume"
+    },
+    "api_path": "unity-gateway",
+    "backend_timeout_seconds": 300,
+    "fault_injection": true,
+    "_consumers_comment": "One APIM product + subscription key per consuming app. tokens_per_minute is APIM's coarse per-app limit (0 = off). tags are sent to Unity Gateway as request tags for usage and spend attribution.",
+    "consumers": [
+      {
+        "name": "app-chatbot",
+        "display_name": "Chatbot",
+        "tokens_per_minute": 50000,
+        "tags": {
+          "cost_center": "<cost-center>",
+          "use_case": "chatbot"
+        },
+        "entra_client_ids": [
+          "<client-app-id> (entra-passthrough only)"
+        ]
+      },
+      {
+        "name": "app-low-quota",
+        "display_name": "Low-quota test app",
+        "tokens_per_minute": 300,
+        "tags": {
+          "cost_center": "<cost-center>",
+          "use_case": "quota-test"
+        },
+        "entra_client_ids": [
+          "<client-app-id> (entra-passthrough only)"
+        ]
+      }
+    ]
+  },
+  "_provider_services_comment": "Optional provider services to create in <catalog>.<schema> (Microsoft Foundry, API key read from api_key_env). Leave empty to reference existing ones.",
+  "provider_services": [
+    {
+      "name": "foundry-direct-p1",
+      "comment": "Microsoft Foundry (pay-as-you-go)",
+      "base_url": "https://<foundry-resource>.services.ai.azure.com/",
+      "api_key_env": "FOUNDRY_API_KEY",
+      "targets": [
+        {
+          "model": "<foundry-deployment>",
+          "native_api_types": [
+            "openai/v1/chat/completions",
+            "openai/v1/responses"
+          ]
+        }
+      ]
+    }
+  ],
+  "_model_services_comment": "Unity Gateway model services in <catalog>.<schema>. Destination kinds: {system_ai: '<system.ai model, e.g. databricks-claude-sonnet-5-5>'} or {provider_service: '<name or catalog.schema.name>', model, native_api_types}. provider_service '$fault_injection' is the always-503 test destination on APIM. Fallbacks are tried in order.",
+  "model_services": [
+    {
+      "name": "claude-sonnet-p1",
+      "comment": "Claude Sonnet (pay-per-token) with a GPT fallback on Microsoft Foundry",
+      "destinations": [
+        {
+          "name": "claude-sonnet",
+          "system_ai": "databricks-claude-sonnet-5-5"
+        }
+      ],
+      "fallback": [
+        {
+          "name": "foundry-gpt",
+          "provider_service": "<foundry-provider-service>",
+          "model": "<foundry-deployment>",
+          "native_api_types": [
+            "openai/v1/chat/completions",
+            "openai/v1/responses"
+          ]
+        }
+      ],
+      "rate_limits": [
+        {
+          "key": "SERVICE",
+          "renewal_period": "MINUTE",
+          "tokens": 1000000
+        }
+      ],
+      "inference_table": {
+        "enabled": true,
+        "table_name_prefix": "claude_sonnet_p1"
+      },
+      "_grant_to_comment": "Who gets EXECUTE: '$service_principal' (key mode), '$me', '$entra_daemon', a user e-mail, group name or application ID. Default: $service_principal in key mode, $me in entra-passthrough.",
+      "grant_to": [
+        "$service_principal"
+      ]
+    },
+    {
+      "name": "fallback-demo-p1",
+      "comment": "Primary always fails (503 from APIM fault injection); proves fallback order",
+      "destinations": [
+        {
+          "name": "always-503",
+          "provider_service": "$fault_injection",
+          "model": "fault",
+          "native_api_types": [
+            "openai/v1/chat/completions"
+          ]
+        }
+      ],
+      "fallback": [
+        {
+          "name": "claude-sonnet",
+          "system_ai": "databricks-claude-sonnet-5-5"
+        },
+        {
+          "name": "foundry-gpt",
+          "provider_service": "<foundry-provider-service>",
+          "model": "<foundry-deployment>",
+          "native_api_types": [
+            "openai/v1/chat/completions",
+            "openai/v1/responses"
+          ]
+        }
+      ],
+      "inference_table": {
+        "enabled": true,
+        "table_name_prefix": "fallback_demo_p1"
+      },
+      "_grant_to_comment": "Who gets EXECUTE: '$service_principal' (key mode), '$me', '$entra_daemon', a user e-mail, group name or application ID. Default: $service_principal in key mode, $me in entra-passthrough.",
+      "grant_to": [
+        "$service_principal"
+      ]
+    }
+  ],
+  "_extra_grants_comment": "EXECUTE grants for the service principal beyond the model services above, e.g. a system.ai model it may call directly.",
+  "extra_grants": [
+    {
+      "securable_type": "model_service",
+      "full_name": "system.ai.claude-sonnet-5-5",
+      "privileges": [
+        "EXECUTE"
+      ]
+    },
+    {
+      "securable_type": "model_service",
+      "full_name": "system.ai.gpt-5-mini",
+      "privileges": [
+        "EXECUTE"
+      ]
+    }
+  ],
+  "_tests_comment": "Used by 'pattern1.py test'. denied_model is a model service the service principal has NO grant on (expect 403 from Unity Gateway).",
+  "tests": {
+    "consumer": "app-chatbot",
+    "quota_consumer": "app-low-quota",
+    "anthropic_model": "system.ai.claude-sonnet-5-5",
+    "openai_model": "system.ai.gpt-5-mini",
+    "denied_model": "<catalog>.<schema>.<model-service-without-grant>",
+    "_entra_comment": "entra-passthrough tests:",
+    "primary_model": "<catalog>.<schema>.claude-sonnet-p1",
+    "user_only_model": "<catalog>.<schema>.<model service granted to users but not to the app>",
+    "user_limited_model": "<catalog>.<schema>.<model service with a USER_DEFAULT limit of a few requests/minute>",
+    "user_limited_requests": 6
+  }
+}

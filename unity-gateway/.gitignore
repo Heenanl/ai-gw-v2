@@ -1,0 +1,4 @@
+# Real configs and deployment outputs hold tenant/workspace details: keep them local.
+config/*.json
+!config/*.example.json
+__pycache__/

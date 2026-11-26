@@ -1,0 +1,22 @@
+<!--
+  Product (one per consuming app, auth_mode key). Runs before the API policy.
+  Sets the app's name and static tags (sent to Unity Gateway as request tags) and its
+  optional coarse APIM token limit. Placeholders are filled by infra/main.bicep.
+-->
+<policies>
+    <inbound>
+        <base />
+        <set-variable name="consumerName" value="__CONSUMER_NAME__" />
+        <set-variable name="consumerTags" value="__CONSUMER_TAGS__" />
+        __TOKEN_LIMIT__
+    </inbound>
+    <backend>
+        <base />
+    </backend>
+    <outbound>
+        <base />
+    </outbound>
+    <on-error>
+        <base />
+    </on-error>
+</policies>
