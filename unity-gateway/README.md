@@ -238,8 +238,8 @@ Findings:
   deployment fail with an opaque 502 (Bad Gateway HTML), not a conflict error.
 ### Team budgets
 
-Run on 2026-11-27 and 2026-12-01 in `key` mode against an Azure Databricks workspace
-(the same StandardV2 APIM), two teams with one app each: `payments` (`app-chatbot`, team
+Run on 2026-11-27 and 2026-12-01 in `key` mode against a Databricks workspace on AWS
+(the same StandardV2 APIM; not yet run on Azure Databricks), two teams with one app each: `payments` (`app-chatbot`, team
 limit $0.05/month) and `lending` (`app-low-quota`, 300 TPM in APIM, per-user limit
 $0.02/day and $0.04/month). Both budgets block usage and send e-mail.
 
@@ -261,9 +261,34 @@ Findings:
 - **APIM limits and budgets interact.** A tight APIM token limit returns 429 long before a
   budget is reached; testing a budget through such an app needs pauses between requests.
 - Budgets are account-level objects: creating or deleting them (`budgets`, `cleanup`) needs
-  an account admin login.
+  a login to the account console host (`accounts.azuredatabricks.net` on Azure) with the
+  account ID that owns the workspace; per the docs, workspace admins may manage budgets
+  scoped to their workspaces.
 - A blocked monthly budget unblocks itself when the month starts (`payments` worked again on
   2026-12-01).
 
+### Team budgets with Entra passthrough (per user)
+
+Run on 2026-12-01 in `entra-passthrough` mode against the Azure Databricks workspace (same
+StandardV2 APIM). Team `lending` has two callers with different identities: `dev-cli` (a
+user token from `az`) and `app-daemon` (an app-only token from the test Entra app). Budget
+`uge-p1-team-lending`: team $5/month, per user $0.02/day and $0.04/month, all blocking.
+`./pattern1.py --config config/pattern1-entra.json test-teams --exhaust lending`: 6/6 passed.
+
+| Check | Result |
+|-------|--------|
+| APIM routes both callers from `claude-sonnet-p1` to `claude-sonnet-p1-team-lending`, and refuses models outside the team | pass |
+| Unity Gateway blocks the **user** once their per-user daily limit is spent (403 `PERMISSION_DENIED`, `Budget "uge-p1-team-lending" … has reached its limit of $0.02`) | pass (after 3 requests / 26 s) |
+| Right after, the app's own identity on the same team and budget is still served | pass (HTTP 200) |
+
+Findings:
+
+- **Per-user budgets follow the real caller through APIM.** With passthrough, APIM routes
+  and tags; Unity Gateway applies the budget to the user (or app service principal) in the
+  token. In `key` mode the same budget would have blocked every app at once.
+- Blocking was faster than in the key-mode run (3 requests / 26 s vs 10 / 89 s), but still
+  lets a request or two through past the limit.
+
 - Not yet tested: a real Claude failure falling back to GPT (the always-503 test proves
-  ordering only), per-user budgets with `entra-passthrough`, and `include_external_spend`.
+  ordering only), guardrails, inference tables on Azure (storage access), and
+  `include_external_spend`.

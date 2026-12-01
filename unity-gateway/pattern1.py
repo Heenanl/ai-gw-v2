@@ -1443,13 +1443,37 @@ def cmd_test_teams(args: argparse.Namespace) -> int:
                 print(f"  {i + 1} requests sent, still allowed")
             time.sleep(args.pause)
         r.check(
-            f"Unity Gateway blocks team {team['name']} once its budget is used",
+            (
+                f"Unity Gateway blocks {consumer} once its per-user limit on team {team['name']} is used"
+                if team.get("per_user") and cfg.auth_mode != "key"
+                else f"Unity Gateway blocks team {team['name']} once its budget is used"
+            ),
             blocked is not None,
             (f"after {sent} requests / {time.monotonic() - started:.0f}s: HTTP {blocked[0]} {short(blocked[1], 220)}")
             if blocked
             else f"not blocked after {sent} requests; lower the limit or raise --max-requests",
         )
         if blocked:
+            # Same team, other identity: a per-user limit blocks only the caller that spent it;
+            # a team (shared) limit blocks everyone on the team. In key mode all apps are one identity.
+            per_user = bool(team.get("per_user")) and cfg.auth_mode != "key"
+            for mate in [c for c in team.get("consumers") or [] if c != consumer]:
+                mh = consumer_headers(cfg, mate, cache)
+                if not mh:
+                    continue
+                status, text, _ = http(f"{unified}/chat/completions", mh, chat_body(asked))
+                if per_user:
+                    r.check(
+                        f"{mate}, another identity on team {team['name']}, is not blocked (the limit is per user)",
+                        status == 200,
+                        f"HTTP {status}" + ("" if status == 200 else f" {short(text, 160)}"),
+                    )
+                else:
+                    r.check(
+                        f"{mate} on team {team['name']} is blocked too (shared team limit)",
+                        budget_blocked(status, text),
+                        f"HTTP {status} {short(text, 160)}",
+                    )
             for other in cfg.teams:
                 if other["name"] == team["name"]:
                     continue
