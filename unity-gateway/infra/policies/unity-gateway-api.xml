@@ -16,6 +16,9 @@
   Then: Databricks-Ai-Gateway-Request-Tags (caller tags, app tags and apim_* tags the caller
   cannot override), unbuffered streaming, token metrics per app.
 
+  Team budgets: when the app belongs to a team, the model it asks for is swapped for the
+  team's own model service (teamModels), whose team tag scopes a Unity Gateway budget.
+
   Unity Gateway owns model permissions, per-model limits, budgets, fallbacks and payload
   logging; APIM owns app onboarding and coarse per-app token limits. Do not duplicate them.
 -->
@@ -54,6 +57,38 @@
             catch { return &quot;&quot;; }
         }" />
 
+        <!-- Team budgets: an app in a team calls the shared model name; APIM sends it to the team's
+             own model service (tagged team=<name>, with its own Unity Gateway budget). -->
+        <set-variable name="teamModel" value="@{
+            var map = context.Variables.GetValueOrDefault&lt;string&gt;(&quot;teamModels&quot;, &quot;&quot;);
+            var model = (string)context.Variables[&quot;model&quot;];
+            if (string.IsNullOrEmpty(map) || string.IsNullOrEmpty(model)) { return &quot;&quot;; }
+            try { var hit = JObject.Parse(map)[model.ToLowerInvariant()]; return hit == null ? &quot;&quot; : (string)hit; }
+            catch { return &quot;&quot;; }
+        }" />
+        <choose>
+            <when condition="@(!string.IsNullOrEmpty((string)context.Variables[&quot;teamModel&quot;]))">
+                <set-body>@{
+                    var body = context.Request.Body.As&lt;JObject&gt;(preserveContent: true);
+                    body[&quot;model&quot;] = (string)context.Variables[&quot;teamModel&quot;];
+                    return body.ToString();
+                }</set-body>
+                <set-variable name="model" value="@((string)context.Variables[&quot;teamModel&quot;])" />
+            </when>
+            <when condition="@(context.Variables.GetValueOrDefault&lt;string&gt;(&quot;teamStrict&quot;, &quot;false&quot;) == &quot;true&quot; &amp;&amp; !string.IsNullOrEmpty((string)context.Variables[&quot;model&quot;]))">
+                <return-response>
+                    <set-status code="403" reason="Forbidden" />
+                    <set-header name="Content-Type" exists-action="override">
+                        <value>application/json</value>
+                    </set-header>
+                    <set-body>@(new JObject(new JProperty(&quot;error&quot;, new JObject(
+                        new JProperty(&quot;code&quot;, &quot;model_not_in_team_budget&quot;),
+                        new JProperty(&quot;message&quot;, &quot;This app may only call the models of its team, so that its spend counts toward the team budget: &quot; + string.Join(&quot;, &quot;, JObject.Parse(context.Variables.GetValueOrDefault&lt;string&gt;(&quot;teamModels&quot;, &quot;{}&quot;)).Properties().Select(p =&gt; p.Name))))
+                    )).ToString())</set-body>
+                </return-response>
+            </when>
+        </choose>
+
         <!-- Chat completions streams only report usage when asked to -->
         <choose>
             <when condition="@(context.Request.Url.Path.EndsWith(&quot;/chat/completions&quot;) &amp;&amp; context.Request.Body?.As&lt;JObject&gt;(preserveContent: true)?[&quot;stream&quot;]?.Value&lt;bool&gt;() == true)">
@@ -83,6 +118,10 @@
 
     <outbound>
         <base />
+        <!-- Which Unity Gateway model service APIM called (the team's copy when team routing applied) -->
+        <set-header name="x-apim-model-service" exists-action="override">
+            <value>@(context.Variables.GetValueOrDefault&lt;string&gt;(&quot;model&quot;, &quot;&quot;))</value>
+        </set-header>
         __SP_OUTBOUND__
     </outbound>
 

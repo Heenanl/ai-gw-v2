@@ -24,9 +24,9 @@ the service principal secret and APIM keys are printed as `export` statements fo
 |------|------------|
 | `infra/main.bicep` | Adds to an **existing** APIM: a `/unity-gateway` API, a backend for `https://<workspace>/ai-gateway`, named values for the service principal, one product and subscription key per app (with an optional token limit), and an optional always-503 API for fallback tests |
 | `infra/policies/unity-gateway-api.xml` | Gets and caches a Databricks OAuth token (client credentials), replaces the caller's credentials, adds `Databricks-Ai-Gateway-Request-Tags`, streams unbuffered, emits token metrics |
-| `infra/policies/unity-gateway-product.xml` | Per-app tags and `llm-token-limit` |
+| `infra/policies/unity-gateway-product.xml` | Per-app tags, `llm-token-limit`, and the app's team model services (team budgets) |
 | `infra/static-egress.bicep` | Optional: APIM v2 with VNet integration behind a NAT gateway, so all APIM egress uses one static IP that a workspace IP access list can allow |
-| `pattern1.py` | `validate`, `sp`, `deploy-apim`, `setup-databricks`, `key`, `test`, `burst`, `usage`, `static-egress`, `allow-egress-ip`, `cleanup` |
+| `pattern1.py` | `validate`, `sp`, `deploy-apim`, `setup-databricks`, `key`, `test`, `budgets`, `test-teams`, `burst`, `usage`, `static-egress`, `allow-egress-ip`, `cleanup` |
 
 ## Who owns which control
 
@@ -38,7 +38,8 @@ confusing 429s and duplicate logs.
 | App onboarding, keys, developer portal | APIM (platform team) | `apim.consumers` |
 | Coarse token limit per app | APIM | `apim.consumers[].tokens_per_minute` |
 | Which models the gateway identity may call | Unity Gateway | grants from `setup-databricks` |
-| Per-model limits, budgets, guardrails | Unity Gateway | `model_services[].rate_limits`, budgets, service policies |
+| Per-model limits, budgets, guardrails | Unity Gateway | `model_services[].rate_limits`, `teams` + `budgets`, service policies |
+| Which team's budget an app spends from | APIM routes, Unity Gateway enforces | `teams[].consumers`, `budgets.restrict_to_team_models` |
 | Routing, fallbacks, traffic split | Unity Gateway | `model_services[].destinations` / `fallback` |
 | Payload logging (system of record) | Unity Gateway | `model_services[].inference_table` |
 | Cost attribution per app / cost centre | Unity Gateway, from APIM's request tags | `apim.consumers[].tags` |
@@ -127,6 +128,34 @@ client = OpenAI(base_url="https://<apim>.azure-api.net/unity-gateway/mlflow/v1",
 with a model service whose destinations all speak that API (a Claude + GPT service exposes
 only the unified API).
 
+## Team budgets
+
+Optional (`teams` and `budgets` in the config). Unity Gateway budgets are scoped by
+workspace and **model service tag**, so each team gets its own copy of the shared model
+services:
+
+1. `setup-databricks` creates `<model>-team-<team>` for each team and model, tagged
+   `<tag_key>=<team>`.
+2. `deploy-apim` gives each app's product a map from the shared model name to its team's
+   copy. The app keeps sending `claude-sonnet-p1`; APIM rewrites `model` and reports the
+   service it called in `x-apim-model-service`. With `restrict_to_team_models`, APIM
+   refuses other models (403 `model_not_in_team_budget`), so all of a team's spend counts
+   toward its budget.
+3. `budgets` (needs an account-level CLI profile, `budgets.account_profile`) creates or
+   updates one budget per team: `alert_at_usd` sends e-mail, `monthly_limit_usd` blocks the
+   team, `per_user` adds daily/monthly limits per caller, with group overrides.
+
+```bash
+./pattern1.py setup-databricks && ./pattern1.py deploy-apim
+./pattern1.py budgets
+./pattern1.py test-teams                          # routing only
+./pattern1.py test-teams --exhaust payments       # spend until the team is blocked (costs real money)
+```
+
+Per-user limits apply to the identity Unity Gateway sees. In `key` mode that is APIM's
+service principal for every app, so a "per user" limit caps the whole gateway's spend on
+that team's models. Use `entra-passthrough` to limit real users.
+
 ## Rotate and clean up
 
 ```bash
@@ -135,8 +164,8 @@ eval "$(./pattern1.py sp --new-secret)" && ./pattern1.py deploy-apim   # new sec
 ./pattern1.py cleanup --yes
 ```
 
-`cleanup` removes the model services, the fault-injection provider and everything this
-example added to APIM. It keeps the service principal, the APIM service and any static
+`cleanup` removes the model services (including team copies), the fault-injection provider,
+the team budgets and everything this example added to APIM. It keeps the service principal, the APIM service and any static
 egress network.
 
 ## Validation record
@@ -207,5 +236,34 @@ Findings:
   payload logging.
 - **APIM quirk:** two APIs with the same display name in one APIM service make the ARM
   deployment fail with an opaque 502 (Bad Gateway HTML), not a conflict error.
+### Team budgets
+
+Run on 2026-11-27 and 2026-12-01 in `key` mode against an Azure Databricks workspace
+(the same StandardV2 APIM), two teams with one app each: `payments` (`app-chatbot`, team
+limit $0.05/month) and `lending` (`app-low-quota`, 300 TPM in APIM, per-user limit
+$0.02/day and $0.04/month). Both budgets block usage and send e-mail.
+
+| Check | Result |
+|-------|--------|
+| APIM routes each team's app from the shared model name to its team's model service (`x-apim-model-service`) | pass |
+| APIM refuses a model outside the team (`restrict_to_team_models`, 403 `model_not_in_team_budget`) | pass |
+| Team limit: Unity Gateway blocks `payments` once its $0.05 is spent (403 `PERMISSION_DENIED`, `Budget "ug-p1-team-payments" … has reached its limit`) | pass (after 10 requests / 89 s) |
+| Per-user daily limit: Unity Gateway blocks `lending` at $0.02 | pass (after 5 requests / 310 s) |
+| The other team keeps working while one is blocked | pass (both directions) |
+
+Findings:
+
+- **Budgets need a tag per team, so each team needs its own model service.** APIM's routing
+  keeps that invisible to apps.
+- **Enforcement lags spend by a minute or more.** The team overshoots its limit by a few
+  requests before the block applies. Set limits with that margin.
+- **The block is a 403 `PERMISSION_DENIED`, not a 429.** Apps should not retry it.
+- **APIM limits and budgets interact.** A tight APIM token limit returns 429 long before a
+  budget is reached; testing a budget through such an app needs pauses between requests.
+- Budgets are account-level objects: creating or deleting them (`budgets`, `cleanup`) needs
+  an account admin login.
+- A blocked monthly budget unblocks itself when the month starts (`payments` worked again on
+  2026-12-01).
+
 - Not yet tested: a real Claude failure falling back to GPT (the always-503 test proves
-  ordering only), budgets, and Entra tokens on AWS or GCP workspaces (token federation).
+  ordering only), per-user budgets with `entra-passthrough`, and `include_external_spend`.

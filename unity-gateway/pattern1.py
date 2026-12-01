@@ -10,9 +10,11 @@ Order:
   validate                      offline checks + Bicep compile
   sp [--new-secret]             find or create the Databricks service principal for APIM
   deploy-apim [--what-if]       add the Unity Gateway API, products and keys to APIM
-  setup-databricks [--dry-run]  model services, fault-injection provider, grants
+  setup-databricks [--dry-run]  model services (incl. team copies + team tags), fault-injection provider, grants
   key --consumer <app>          export that app's APIM key
   test                          end-to-end checks through APIM
+  budgets [--dry-run]           one Unity Gateway budget per team (needs an account-level CLI profile)
+  test-teams [--exhaust TEAM]   team routing; --exhaust spends until that team's budget blocks it
   burst --model <m> --n 20      parallel requests: which layer answers 429
   usage                         Unity Gateway usage by app (request tags)
   static-egress [--what-if]     optional: one static outbound IP for APIM (v2 + VNet + NAT)
@@ -45,6 +47,7 @@ TEMPLATE = HERE / "infra" / "main.bicep"
 APIM_API_VERSION = "2024-05-01"
 FAULT = "$fault_injection"
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+TEAM_RE = re.compile(r"^[a-z0-9_]+$")
 RATE_LIMIT_KEYS = {"USER": True, "USER_GROUP": True, "SERVICE_PRINCIPAL": True, "SERVICE": False, "USER_DEFAULT": False}
 
 
@@ -133,7 +136,93 @@ class Config:
                         e.append(f"{w}: set system_ai, or provider_service and model")
                     if dest.get("provider_service") == FAULT and not apim.get("fault_injection"):
                         e.append(f"{w} uses {FAULT} but apim.fault_injection is false")
+        e += self._validate_teams(consumers)
         return e
+
+    def _validate_teams(self, consumers: list[dict]) -> list[str]:
+        teams = self.d.get("teams") or []
+        if not teams:
+            return []
+        e: list[str] = []
+        models = {ms.get("name") for ms in self.d.get("model_services") or []}
+        consumer_names = {c.get("name") for c in consumers}
+        seen: dict[str, str] = {}
+        for i, t in enumerate(teams):
+            w = f"teams[{i}]"
+            if not TEAM_RE.match(str(t.get("name", ""))):
+                e.append(f"{w}.name: lowercase letters, digits and underscores")
+            for c in t.get("consumers") or []:
+                if c not in consumer_names:
+                    e.append(f"{w}.consumers: {c!r} is not in apim.consumers")
+                elif c in seen:
+                    e.append(f"{w}.consumers: {c!r} is already in team {seen[c]!r}; an app belongs to one team")
+                else:
+                    seen[c] = t.get("name", "")
+            if not t.get("models"):
+                e.append(f"{w}.models: list the model_services[].name entries this team gets its own copy of")
+            for m in t.get("models") or []:
+                if m not in models:
+                    e.append(f"{w}.models: {m!r} is not in model_services")
+            limit = t.get("monthly_limit_usd")
+            if not isinstance(limit, (int, float)) or isinstance(limit, bool) or limit <= 0:
+                e.append(f"{w}.monthly_limit_usd must be a positive number")
+            alerts = t.get("alert_at_usd") or []
+            if len(alerts) > 3:
+                e.append(f"{w}.alert_at_usd: at most 3 (a budget has at most 4 shared thresholds)")
+            if any(not isinstance(a, (int, float)) or a <= 0 or (isinstance(limit, (int, float)) and a >= limit) for a in alerts):
+                e.append(f"{w}.alert_at_usd: positive amounts below monthly_limit_usd")
+            if alerts and not self.budget_emails:
+                e.append(f"{w}.alert_at_usd needs budgets.alert_emails")
+            pu = t.get("per_user") or {}
+            for o in pu.get("overrides") or []:
+                if bool(o.get("group")) == bool(o.get("user")):
+                    e.append(f"{w}.per_user.overrides: set exactly one of group or user")
+                for period in ("daily_usd", "monthly_usd"):
+                    if period in o and period not in pu:
+                        e.append(f"{w}.per_user.overrides: {period} needs a default per_user.{period}")
+                    elif period in o and o[period] <= pu[period]:
+                        e.append(f"{w}.per_user.overrides: {period} must be higher than the default")
+        return e
+
+    @property
+    def teams(self) -> list[dict]:
+        return self.d.get("teams") or []
+
+    @property
+    def budgets(self) -> dict:
+        return self.d.get("budgets") or {}
+
+    @property
+    def budget_emails(self) -> list[str]:
+        return [x for x in self.budgets.get("alert_emails") or [] if not _placeholder(x)]
+
+    @property
+    def tag_key(self) -> str:
+        return self.budgets.get("tag_key") or "team"
+
+    def team_of(self, consumer: str) -> dict | None:
+        return next((t for t in self.teams if consumer in (t.get("consumers") or [])), None)
+
+    def team_service(self, model_service: str, team: str) -> str:
+        """Name of a team's own copy of a model service, e.g. claude-sonnet-p1-team-payments."""
+        return f"{model_service}-team-{team.replace('_', '-')}"
+
+    def team_model_map(self, consumer: str) -> dict[str, str]:
+        """Model name the app sends (lower case) -> the team's model service, for APIM to rewrite."""
+        team = self.team_of(consumer)
+        if team is None:
+            return {}
+        return {
+            f"{self.schema_full}.{m}".lower(): f"{self.schema_full}.{self.team_service(m, team['name'])}"
+            for m in team["models"]
+        }
+
+    def team_tags(self, consumer: str) -> dict[str, str]:
+        team = self.team_of(consumer)
+        return {self.tag_key: team["name"]} if team else {}
+
+    def consumer_tags(self, c: dict) -> dict[str, str]:
+        return {**{k: str(v) for k, v in (c.get("tags") or {}).items() if not _placeholder(v)}, **self.team_tags(c["name"])}
 
     @property
     def az(self) -> dict:
@@ -385,6 +474,11 @@ def resolve_client_id(cfg: Config, value: str) -> str:
     return value
 
 
+def team_strict(cfg: Config) -> bool:
+    """budgets.restrict_to_team_models: team apps may only call their team's model services."""
+    return bool(cfg.budgets.get("restrict_to_team_models", False))
+
+
 def caller_auth_policy(cfg: Config) -> str:
     """entra-passthrough: validate the caller's Entra token and map its client app to a consumer."""
     entra = cfg.apim.get("entra") or {}
@@ -411,12 +505,18 @@ def caller_auth_policy(cfg: Config) -> str:
     ]
     for c, ids in mapping:
         arr = ", ".join(f"{q}{_xml(i)}{q}" for i in ids)
-        tags = json.dumps({**{k: str(v) for k, v in (c.get("tags") or {}).items() if not _placeholder(v)}, "app": c["name"]})
+        tags = json.dumps({**cfg.consumer_tags(c), "app": c["name"]})
         lines += [
             f'    <when condition="@(Array.IndexOf(new[] {{ {arr} }}, (string)context.Variables[{q}callerApp{q}]) &gt;= 0)">',
             f'        <set-variable name="consumerName" value="{_xml(c["name"])}" />',
             f'        <set-variable name="consumerTags" value="{_xml(tags)}" />',
         ]
+        team_map = cfg.team_model_map(c["name"])
+        if team_map:
+            lines += [
+                f'        <set-variable name="teamModels" value="{_xml(json.dumps(team_map))}" />',
+                f'        <set-variable name="teamStrict" value="{str(team_strict(cfg)).lower()}" />',
+            ]
         if c.get("tokens_per_minute", 0) > 0:
             lines.append(
                 f'        <llm-token-limit counter-key="{_xml(cfg.prefix + "-" + c["name"])}" tokens-per-minute="{int(c["tokens_per_minute"])}" '
@@ -446,7 +546,9 @@ def apim_parameters(cfg: Config, client_id: str, secret: str) -> dict:
                 "name": c["name"],
                 "displayName": c.get("display_name") or c["name"],
                 "tokensPerMinute": c.get("tokens_per_minute", 0),
-                "tags": {k: str(v) for k, v in (c.get("tags") or {}).items() if not _placeholder(v)},
+                "tags": cfg.consumer_tags(c),
+                "teamModels": json.dumps(cfg.team_model_map(c["name"])) if cfg.team_of(c["name"]) else "",
+                "teamStrict": team_strict(cfg) and cfg.team_of(c["name"]) is not None,
             }
             for c in cfg.consumers
         ],
@@ -600,6 +702,61 @@ def model_service_body(cfg: Config, ms: dict, sp_app_id: str) -> dict:
     return {"comment": ms.get("comment", ""), "config": config}
 
 
+def team_services(cfg: Config) -> list[tuple[str, dict, dict]]:
+    """(team model service name, base model service config, team) for every team copy."""
+    by_name = {ms["name"]: ms for ms in cfg.d.get("model_services", [])}
+    return [(cfg.team_service(m, t["name"]), by_name[m], t) for t in cfg.teams for m in t["models"]]
+
+
+def upsert_model_service(dbx: Dbx, cfg: Config, name: str, body: dict, dry: bool) -> None:
+    full = f"{cfg.schema_full}.{name}"
+    existing = dbx.get("ai-gateway", "get-model-service", f"model-services/{full}")
+    if existing is None:
+        print(f"create model service {full}")
+        if dry:
+            print(json.dumps(body, indent=2))
+        else:
+            created = dbx.json("ai-gateway", "create-model-service", f"schemas/{cfg.schema_full}", name, body=body)
+            print(f"  supported_api_types: {created.get('supported_api_types')}")
+        return
+    masks = ["comment", "config.routing.destinations", "config.routing.fallback.destinations"]
+    body["config"]["routing"].setdefault("fallback", {"destinations": []})
+    if "rate_limits" in body["config"]:
+        masks.append("config.rate_limits")
+    print(f"update model service {full}: {','.join(masks)}")
+    if not dry:
+        extra = ["--etag", existing["etag"]] if existing.get("etag") else []
+        updated = dbx.json("ai-gateway", "update-model-service", f"model-services/{full}", ",".join(masks), *extra, body=body)
+        print(f"  supported_api_types: {updated.get('supported_api_types')}")
+
+
+def tag_model_service(dbx: Dbx, cfg: Config, name: str, value: str, dry: bool) -> None:
+    """Service tag (Unity Catalog entity tag): reaches system.billing.usage.custom_tags and scopes budgets."""
+    full, key = f"{cfg.schema_full}.{name}", cfg.tag_key
+    current = dbx.get("entity-tag-assignments", "list", "model-services", full) or []  # None: not created yet (dry run)
+    current = current if isinstance(current, list) else current.get("tag_assignments", [])
+    have = next((t.get("tag_value") for t in current if t.get("tag_key") == key), None)
+    if have == value:
+        print(f"  tag {key}={value} already on {full}")
+        return
+    verb = "create" if have is None else "update"
+    print(f"  tag {key}={value} on {full}" + ("" if have is None else f" (was {have})"))
+    if dry:
+        return
+    if verb == "create":
+        dbx.json("entity-tag-assignments", "create", full, key, "model-services", "--tag-value", value)
+    else:
+        dbx.json(
+            "entity-tag-assignments",
+            "update",
+            "model-services",
+            full,
+            key,
+            "tag_value",
+            body={"entity_type": "model-services", "entity_name": full, "tag_key": key, "tag_value": value},
+        )
+
+
 def cmd_setup_databricks(args: argparse.Namespace) -> int:
     cfg = Config(Path(args.config))
     dbx = Dbx(cfg)
@@ -678,33 +835,25 @@ def cmd_setup_databricks(args: argparse.Namespace) -> int:
             print(f"fault-injection provider {cfg.fault_provider_name} exists")
 
     for ms in cfg.d.get("model_services", []):
-        full = f"{cfg.schema_full}.{ms['name']}"
+        upsert_model_service(dbx, cfg, ms["name"], model_service_body(cfg, ms, sp_app or "$service_principal"), dry)
+
+    # Team budgets: each team gets its own copy of the listed model services, tagged team=<name>.
+    for name, ms, team in team_services(cfg):
         body = model_service_body(cfg, ms, sp_app or "$service_principal")
-        existing = dbx.get("ai-gateway", "get-model-service", f"model-services/{full}")
-        if existing is None:
-            print(f"create model service {full}")
-            if dry:
-                print(json.dumps(body, indent=2))
-            else:
-                created = dbx.json("ai-gateway", "create-model-service", f"schemas/{cfg.schema_full}", ms["name"], body=body)
-                print(f"  supported_api_types: {created.get('supported_api_types')}")
-        else:
-            masks = ["comment", "config.routing.destinations", "config.routing.fallback.destinations"]
-            body["config"]["routing"].setdefault("fallback", {"destinations": []})
-            if "rate_limits" in body["config"]:
-                masks.append("config.rate_limits")
-            print(f"update model service {full}: {','.join(masks)}")
-            if not dry:
-                extra = ["--etag", existing["etag"]] if existing.get("etag") else []
-                updated = dbx.json(
-                    "ai-gateway", "update-model-service", f"model-services/{full}", ",".join(masks), *extra, body=body
-                )
-                print(f"  supported_api_types: {updated.get('supported_api_types')}")
+        body["comment"] = f"Team {team['name']}: {ms.get('comment') or ms['name']} (spend counts toward the team budget)"
+        it = body["config"].get("inference_table")
+        if it:
+            it["table_name_prefix"] = f"{it['table_name_prefix']}_team_{team['name']}"
+        upsert_model_service(dbx, cfg, name, body, dry)
+        tag_model_service(dbx, cfg, name, team["name"], dry)
 
     grants: list[tuple[str, str, str, list[str]]] = []
     for ms in cfg.d.get("model_services", []):
         for who in ms.get("grant_to") or default_grantees:
             grants.append((principal(who), "model_service", f"{cfg.schema_full}.{ms['name']}", ["EXECUTE"]))
+    for name, ms, team in team_services(cfg):
+        for who in team.get("grant_to") or ms.get("grant_to") or default_grantees:
+            grants.append((principal(who), "model_service", f"{cfg.schema_full}.{name}", ["EXECUTE"]))
     for g in cfg.d.get("extra_grants", []):
         for who in g.get("grant_to") or default_grantees:
             grants.append((principal(who), g["securable_type"], g["full_name"], g.get("privileges") or ["EXECUTE"]))
@@ -717,6 +866,165 @@ def cmd_setup_databricks(args: argparse.Namespace) -> int:
             continue
         rc, out, err = dbx.run("grants", "update", kind, name, body={"changes": [{"principal": who, "add": privs}]}, check=False)
         print(f"{'granted' if rc == 0 else 'FAILED '} {label}" + ("" if rc == 0 else f"\n  {(err or out).strip()[:300]}"))
+    return 0
+
+
+# --------------------------------------------------------------------------- team budgets
+
+
+class AccountDbx:
+    """Databricks CLI against the account console: budgets are account-level objects."""
+
+    def __init__(self, cfg: Config) -> None:
+        self.exe = shutil.which("databricks") or "databricks"
+        self.profile = cfg.budgets.get("account_profile") or ""
+        if _placeholder(self.profile):
+            raise ConfigError(
+                "budgets.account_profile is not set. Budgets need an account-level login (account admin, or workspace "
+                "admin for budgets on their workspace): databricks auth login --host https://accounts.azuredatabricks.net "
+                "--account-id <account-id> --profile <name>"
+            )
+
+    def json(self, *args: str, body: dict | None = None) -> object:
+        cmd = [self.exe, "account", *args, "--profile", self.profile, "-o", "json"]
+        tmp = None
+        try:
+            if body is not None:
+                fd, tmp = tempfile.mkstemp(suffix=".json")
+                with os.fdopen(fd, "w") as fh:
+                    json.dump(body, fh)
+                cmd += ["--json", f"@{tmp}"]
+            out = _run(cmd)[1]
+        finally:
+            if tmp:
+                os.unlink(tmp)
+        return json.loads(out) if out.strip() else {}
+
+    def principal_id(self, override: dict) -> int:
+        if override.get("group"):
+            kind, filt = "groups", f'displayName eq "{override["group"]}"'
+        else:
+            kind, filt = "users", f'userName eq "{override["user"]}"'
+        found = self.json(kind, "list", "--filter", filt)
+        found = found if isinstance(found, list) else (found or {}).get("Resources", [])
+        if not found:
+            raise ConfigError(f"account {kind[:-1]} {override.get('group') or override.get('user')!r} not found")
+        return int(found[0]["id"])
+
+
+def workspace_id(dbx: Dbx, cfg: Config) -> int:
+    wid = cfg.budgets.get("workspace_id")
+    if wid and not _placeholder(str(wid)):
+        return int(wid)
+    out = dbx.json("api", "get", "/api/2.1/unity-catalog/current-metastore-assignment")
+    assert isinstance(out, dict)
+    return int(out["workspace_id"])
+
+
+def budget_name(cfg: Config, team: dict) -> str:
+    return f"{cfg.prefix}-p1-team-{team['name']}"
+
+
+def team_budget_body(cfg: Config, team: dict, wid: int, principal_id: object) -> dict:
+    """Unity Gateway budget for one team: shared monthly thresholds (the highest blocks) plus per-user limits."""
+
+    def alert(period: str, usd: float, scope: str, actions: list[dict], overrides: list[dict] | None = None) -> dict:
+        a = {
+            "time_period": period,
+            "trigger_type": "CUMULATIVE_SPENDING_EXCEEDED",
+            "quantity_type": "LIST_PRICE_DOLLARS_USD",
+            "quantity_threshold": f"{usd:g}",
+            "scope_type": f"ALERT_CONFIGURATION_SCOPE_TYPE_{scope}",
+            "action_configurations": actions,
+        }
+        if overrides:
+            a["principal_overrides"] = overrides
+        return a
+
+    emails = [{"action_type": "EMAIL_NOTIFICATION", "target": e} for e in cfg.budget_emails]
+    block = [{"action_type": "BLOCK_USAGE"}]
+    alerts = [alert("MONTH", a, "SHARED", emails) for a in sorted(team.get("alert_at_usd") or [])]
+    alerts.append(alert("MONTH", team["monthly_limit_usd"], "SHARED", emails + block))
+    pu = team.get("per_user") or {}
+    pu_actions = emails + (block if pu.get("block", True) else [])
+    for period, key in (("DAY", "daily_usd"), ("MONTH", "monthly_usd")):
+        if key in pu:
+            overrides = [
+                {"principal_id": principal_id(o), "override_threshold": f"{o[key]:g}"}
+                for o in pu.get("overrides") or []
+                if key in o
+            ]
+            alerts.append(alert(period, pu[key], "PER_USER", pu_actions, overrides))
+    budget: dict = {
+        "display_name": budget_name(cfg, team),
+        "resource_type": "BUDGET_RESOURCE_TYPE_UNITY_AI_GATEWAY",
+        "filter": {
+            "workspace_id": {"operator": "IN", "values": [wid]},
+            "tags": [{"key": cfg.tag_key, "value": {"operator": "IN", "values": [team["name"]]}}],
+        },
+        "alert_configurations": alerts,
+    }
+    if cfg.budgets.get("include_external_spend"):
+        budget["include_external_spend"] = True
+    return budget
+
+
+def _canon(value: object) -> object:
+    if isinstance(value, dict):
+        return {k: _canon(v) for k, v in sorted(value.items())}
+    if isinstance(value, list):
+        return sorted((_canon(v) for v in value), key=lambda v: json.dumps(v, sort_keys=True))
+    return str(value)
+
+
+def list_budgets(acct: AccountDbx) -> list[dict]:
+    out = acct.json("budgets", "list")
+    return out if isinstance(out, list) else (out or {}).get("budgets", [])
+
+
+def cmd_budgets(args: argparse.Namespace) -> int:
+    cfg = Config(Path(args.config))
+    if not cfg.teams:
+        raise ConfigError("no teams in the config; add a teams section (see config/pattern1.example.json)")
+    dbx = Dbx(cfg)
+    wid = workspace_id(dbx, cfg)
+    acct = None if args.dry_run else AccountDbx(cfg)
+    existing = {b.get("display_name"): b for b in list_budgets(acct)} if acct else {}
+    pid = acct.principal_id if acct else (lambda o: f"<account id of {o.get('group') or o.get('user')}>")
+    ids = {}
+    for team in cfg.teams:
+        body = team_budget_body(cfg, team, wid, pid)
+        name = body["display_name"]
+        have = existing.get(name)
+        services = ", ".join(f"{cfg.schema_full}.{cfg.team_service(m, team['name'])}" for m in team["models"])
+        print(f"\nbudget {name}: {cfg.tag_key}={team['name']} in workspace {wid} ({services})")
+        for a in body["alert_configurations"]:
+            acts = "+".join(sorted({x["action_type"].split("_")[0].lower() for x in a["action_configurations"]}))
+            scope = "per user" if a["scope_type"].endswith("PER_USER") else "team"
+            extra = f", {len(a['principal_overrides'])} override(s)" if a.get("principal_overrides") else ""
+            print(f"  {scope:8s} {a['time_period']:5s} ${a['quantity_threshold']:>8s} -> {acts or 'track only'}{extra}")
+        if args.dry_run:
+            print(json.dumps({"budget": body}, indent=2))
+            continue
+        assert acct is not None
+        if have and _canon(have.get("filter")) != _canon(body["filter"]):
+            # The filter (scope) is immutable: replace the budget.
+            print(f"  scope changed: deleting and recreating {have['budget_configuration_id']}")
+            acct.json("budgets", "delete", have["budget_configuration_id"])
+            have = None
+        if have:
+            bid = have["budget_configuration_id"]
+            body["budget_configuration_id"] = bid
+            acct.json("budgets", "update", bid, body={"budget": body})
+            print(f"  updated {bid}")
+        else:
+            res = acct.json("budgets", "create", body={"budget": body})
+            assert isinstance(res, dict)
+            bid = (res.get("budget") or res).get("budget_configuration_id")
+            print(f"  created {bid}")
+        ids[team["name"]] = bid
+    if ids:
+        cfg.save_outputs({"teamBudgets": ids})
     return 0
 
 
@@ -1041,6 +1349,137 @@ def test_entra(cfg: Config) -> int:
     return 1 if failed else 0
 
 
+def consumer_headers(cfg: Config, consumer: str, cache: dict) -> dict | None:
+    """Credentials to call APIM as one app: its APIM key (key mode) or an Entra token for it (passthrough)."""
+    if consumer in cache:
+        return cache[consumer]
+    c = next(x for x in cfg.consumers if x["name"] == consumer)
+    h: dict | None = None
+    if cfg.auth_mode == "key":
+        h = {"api-key": apim_key(Az(cfg), cfg, consumer)}
+    elif "azure-cli" in c["entra_client_ids"]:
+        h = {"Authorization": f"Bearer {entra_token_user(Az(cfg))}"}
+    elif "$entra_daemon" in c["entra_client_ids"]:
+        cid, secret = os.environ.get("UG_DAEMON_CLIENT_ID", ""), os.environ.get("UG_DAEMON_CLIENT_SECRET", "")
+        if cid and secret:
+            h = {"Authorization": f"Bearer {entra_token_app(cfg.apim['entra']['tenant_id'], cid, secret)}"}
+    cache[consumer] = h
+    return h
+
+
+def budget_blocked(status: int, text: str) -> bool:
+    return status in (402, 403, 429) and "budget" in text.lower()
+
+
+def cmd_test_teams(args: argparse.Namespace) -> int:
+    """Team routing (always) and, with --exhaust TEAM, spend until the team's budget blocks it."""
+    cfg = Config(Path(args.config))
+    if not cfg.teams:
+        raise ConfigError("no teams in the config")
+    out = cfg.outputs()
+    unified = out["unifiedBaseUrl"]
+    r, cache = Results(), {}
+    print(f"APIM {out['gatewayUrl']} ({cfg.auth_mode})  ->  Unity Gateway {cfg.host}\n")
+
+    print("Team routing (owned by APIM): the app asks for the shared model, APIM calls its team's copy")
+    for team in cfg.teams:
+        for consumer in team.get("consumers") or []:
+            h = consumer_headers(cfg, consumer, cache)
+            if h is None:
+                print(f"  skip  {consumer}: no credentials (entra daemon: eval \"$(./pattern1.py entra-daemon --new-secret)\")")
+                continue
+            for m in team["models"]:
+                asked = f"{cfg.schema_full}.{m}"
+                want = f"{cfg.schema_full}.{cfg.team_service(m, team['name'])}"
+                status, text, hdrs = http(f"{unified}/chat/completions", h, chat_body(asked))
+                got = {k.lower(): v for k, v in hdrs.items()}.get("x-apim-model-service", "")
+                r.check(
+                    f"{consumer} ({team['name']}) asks {m} -> {want.split('.')[-1]}",
+                    status == 200 and got.lower() == want.lower(),
+                    f"HTTP {status}, x-apim-model-service={got}" + ("" if status == 200 else f" {short(text, 140)}"),
+                )
+            if team_strict(cfg):
+                other = (cfg.d.get("tests") or {}).get("anthropic_model") or "system.ai.claude-sonnet-5-5"
+                status, text, _ = http(f"{unified}/chat/completions", h, chat_body(other))
+                r.check(
+                    f"{consumer} calling {other} outside its team is refused by APIM",
+                    status == 403 and "model_not_in_team_budget" in text,
+                    f"HTTP {status} {short(text, 120)}",
+                )
+    no_team = [c["name"] for c in cfg.consumers if cfg.team_of(c["name"]) is None]
+    for consumer in no_team[:1]:
+        h = consumer_headers(cfg, consumer, cache)
+        m = cfg.teams[0]["models"][0]
+        if h:
+            status, text, hdrs = http(f"{unified}/chat/completions", h, chat_body(f"{cfg.schema_full}.{m}"))
+            got = {k.lower(): v for k, v in hdrs.items()}.get("x-apim-model-service", "")
+            r.check(
+                f"{consumer} (no team) keeps the shared {m}",
+                status == 200 and got.lower().endswith("." + m.lower()),
+                f"HTTP {status}, x-apim-model-service={got}",
+            )
+
+    if args.exhaust:
+        team = next((t for t in cfg.teams if t["name"] == args.exhaust), None)
+        if team is None:
+            raise ConfigError(f"no team {args.exhaust!r}")
+        consumer = next((c for c in team.get("consumers") or [] if consumer_headers(cfg, c, cache)), None)
+        if consumer is None:
+            raise ConfigError(f"team {team['name']}: no consumer with credentials")
+        h = consumer_headers(cfg, consumer, cache)
+        asked = f"{cfg.schema_full}.{team['models'][0]}"
+        print(f"\nTeam budget (owned by Unity Gateway): {consumer} spends on {asked} until blocked (max {args.max_requests})")
+        prompt = "Write about 400 words on the history of the Dutch canal system."
+        blocked, sent, started = None, 0, time.monotonic()
+        for i in range(args.max_requests):
+            status, text, _ = http(f"{unified}/chat/completions", h, chat_body(asked, prompt, max_tokens=800))
+            sent += 1
+            if budget_blocked(status, text):
+                blocked = (status, text)
+                break
+            if status != 200:
+                print(f"  request {i + 1}: HTTP {status} {short(text, 160)}")
+            elif (i + 1) % 5 == 0:
+                print(f"  {i + 1} requests sent, still allowed")
+            time.sleep(args.pause)
+        r.check(
+            f"Unity Gateway blocks team {team['name']} once its budget is used",
+            blocked is not None,
+            (f"after {sent} requests / {time.monotonic() - started:.0f}s: HTTP {blocked[0]} {short(blocked[1], 220)}")
+            if blocked
+            else f"not blocked after {sent} requests; lower the limit or raise --max-requests",
+        )
+        if blocked:
+            for other in cfg.teams:
+                if other["name"] == team["name"]:
+                    continue
+                oc = next((c for c in other.get("consumers") or [] if consumer_headers(cfg, c, cache)), None)
+                if oc:
+                    status, text, _ = http(
+                        f"{unified}/chat/completions", consumer_headers(cfg, oc, cache), chat_body(f"{cfg.schema_full}.{other['models'][0]}")
+                    )
+                    r.check(
+                        f"team {other['name']} ({oc}) is not affected",
+                        status == 200,
+                        f"HTTP {status}" + ("" if status == 200 else f" {short(text, 140)}"),
+                    )
+            for c in no_team[:1]:
+                hh = consumer_headers(cfg, c, cache)
+                if hh:
+                    status, text, _ = http(f"{unified}/chat/completions", hh, chat_body(asked))
+                    r.check(
+                        f"{c} (no team) still uses the shared {asked.split('.')[-1]}",
+                        status == 200,
+                        f"HTTP {status}" + ("" if status == 200 else f" {short(text, 140)}"),
+                    )
+
+    failed = [x for x in r.rows if not x[1]]
+    print(f"\n{len(r.rows) - len(failed)}/{len(r.rows)} checks passed")
+    for label, _, detail in failed:
+        print(f"  FAIL {label}: {detail}")
+    return 1 if failed else 0
+
+
 def cmd_burst(args: argparse.Namespace) -> int:
     cfg = Config(Path(args.config))
     out = cfg.outputs()
@@ -1111,7 +1550,7 @@ def cmd_usage(args: argparse.Namespace) -> int:
     table(
         sql(
             dbx,
-            f"SELECT request_tags['app'] AS app, request_tags['cost_center'] AS cost_center, service_name, destination_name, "
+            f"SELECT request_tags['app'] AS app, request_tags['{cfg.tag_key}'] AS team, request_tags['cost_center'] AS cost_center, service_name, destination_name, "
             f"requester, count(*) AS requests, sum(total_tokens) AS tokens FROM system.ai_gateway.usage "
             f"WHERE event_time > now() - INTERVAL {args.hours} HOURS AND request_tags['apim_subscription'] IS NOT NULL "
             f"GROUP BY ALL ORDER BY app, service_name",
@@ -1133,12 +1572,19 @@ def cmd_validate(args: argparse.Namespace) -> int:
     for ms in cfg.d.get("model_services", []):
         print(f"\nmodel service {cfg.schema_full}.{ms['name']}")
         print(json.dumps(model_service_body(cfg, ms, "<sp-application-id>"), indent=2))
+    for t in cfg.teams:
+        print(f"\nteam {t['name']} ({cfg.tag_key}={t['name']}, ${t['monthly_limit_usd']:g}/month): apps {', '.join(t.get('consumers') or [])}")
+        for c in t.get("consumers") or []:
+            for asked, team_ms in cfg.team_model_map(c).items():
+                print(f"  {c}: {asked} -> {team_ms}")
     return 0
 
 
 def cmd_cleanup(args: argparse.Namespace) -> int:
     cfg = Config(Path(args.config))
     services = [f"{cfg.schema_full}.{ms['name']}" for ms in cfg.d.get("model_services", [])]
+    services += [f"{cfg.schema_full}.{name}" for name, _, _ in team_services(cfg)]
+    budgets = [budget_name(cfg, t) for t in cfg.teams]
     apim_items = [
         f"apis/{cfg.apim.get('api_path', 'unity-gateway')}",
         "apis/ug-fault-injection",
@@ -1152,6 +1598,8 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     print("Removes model services: " + ", ".join(services))
     print(f"Removes provider service: {cfg.fault_provider_name}")
     print(f"Removes from APIM {cfg.az['apim_name']}: " + ", ".join(apim_items))
+    if budgets:
+        print("Removes budgets (account): " + ", ".join(budgets))
     print(f"Keeps the service principal {cfg.sp['display_name']} (delete it in the workspace if no longer needed).")
     if not args.yes:
         print("\nRe-run with --yes to delete.")
@@ -1164,6 +1612,15 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         "ai-gateway", "delete-model-provider-service", f"model-provider-services/{cfg.fault_provider_name}", check=False
     )
     print(f"  {'deleted' if rc == 0 else 'skip   '} {cfg.fault_provider_name}")
+    if budgets:
+        try:
+            acct = AccountDbx(cfg)
+            for b in list_budgets(acct):
+                if b.get("display_name") in budgets:
+                    acct.json("budgets", "delete", b["budget_configuration_id"])
+                    print(f"  deleted budget {b['display_name']}")
+        except (ConfigError, CliError) as exc:
+            print(f"  skip    budgets: {short(str(exc), 160)}")
     base = (
         f"https://management.azure.com/subscriptions/{az.subscription_id()}/resourceGroups/{cfg.az['resource_group']}"
         f"/providers/Microsoft.ApiManagement/service/{cfg.az['apim_name']}"
@@ -1312,6 +1769,14 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--env")
     s.set_defaults(func=cmd_key)
     sub.add_parser("test").set_defaults(func=cmd_test)
+    s = sub.add_parser("budgets", help="create/update one Unity Gateway budget per team (account-level login)")
+    s.add_argument("--dry-run", action="store_true")
+    s.set_defaults(func=cmd_budgets)
+    s = sub.add_parser("test-teams", help="team routing; --exhaust TEAM spends until that team's budget blocks")
+    s.add_argument("--exhaust", metavar="TEAM")
+    s.add_argument("--max-requests", type=int, default=40)
+    s.add_argument("--pause", type=float, default=2.0, help="seconds between spend requests")
+    s.set_defaults(func=cmd_test_teams)
     s = sub.add_parser("burst")
     s.add_argument("--model", required=True, help="model service three-part name")
     s.add_argument("--consumer")

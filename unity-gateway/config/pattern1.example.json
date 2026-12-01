@@ -180,6 +180,48 @@
       ]
     }
   ],
+  "_teams_comment": "Optional team budgets. Each team gets its own copy of the listed model services (<model>-team-<team>), tagged <tag_key>=<team>. APIM sends the team's apps to those copies when they ask for the shared model name, so the apps do not change. One Unity Gateway budget per team ('pattern1.py budgets') is scoped to the tag: alert_at_usd send e-mail, monthly_limit_usd blocks the team, per_user adds a daily/monthly limit per caller (per user only in entra-passthrough; in key mode every app is APIM's service principal).",
+  "budgets": {
+    "account_profile": "<databricks CLI profile for https://accounts.azuredatabricks.net>",
+    "workspace_id": "",
+    "tag_key": "team",
+    "alert_emails": [
+      "<finops-or-team-lead@example.com>"
+    ],
+    "_restrict_comment": "true = APIM refuses calls from a team's apps to models outside the team's copies, so all their spend counts toward the team budget.",
+    "restrict_to_team_models": false,
+    "_external_comment": "true = also count estimated external model spend (Foundry GPT through a model provider service). Beta: enable 'External Model Spend in Budgets' in the account console Previews. Fixed at creation.",
+    "include_external_spend": false
+  },
+  "teams": [
+    {
+      "name": "payments",
+      "consumers": [
+        "app-chatbot"
+      ],
+      "models": [
+        "claude-sonnet-p1"
+      ],
+      "monthly_limit_usd": 2000,
+      "alert_at_usd": [
+        1500
+      ],
+      "per_user": {
+        "daily_usd": 25,
+        "monthly_usd": 200,
+        "block": true,
+        "overrides": [
+          {
+            "group": "<account-group-of-power-users>",
+            "daily_usd": 50,
+            "monthly_usd": 500
+          }
+        ]
+      },
+      "_grant_to_comment": "Optional. Who gets EXECUTE on the team's copies; default: grant_to of the model service.",
+      "grant_to": []
+    }
+  ],
   "_tests_comment": "Used by 'pattern1.py test'. denied_model is a model service the service principal has NO grant on (expect 403 from Unity Gateway).",
   "tests": {
     "consumer": "app-chatbot",

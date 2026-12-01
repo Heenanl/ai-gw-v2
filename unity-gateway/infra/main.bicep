@@ -35,7 +35,7 @@ param resourcePrefix string = 'ug'
 @description('Public APIM path for Unity Gateway. Clients use <gateway>/<path>/mlflow/v1, /openai/v1 or /anthropic.')
 param apiPath string = 'unity-gateway'
 
-@description('Consuming apps: [{ name, displayName, tokensPerMinute, tags }]. tokensPerMinute 0 = no APIM limit.')
+@description('Consuming apps: [{ name, displayName, tokensPerMinute, tags, teamModels, teamStrict }]. tokensPerMinute 0 = no APIM limit. teamModels = JSON map from the model name the app sends to its team\'s model service.')
 param consumers array
 
 @description('Seconds APIM waits for Unity Gateway.')
@@ -221,14 +221,22 @@ resource productPolicies 'Microsoft.ApiManagement/service/products/policies@2024
       format: 'rawxml'
       value: replace(
         replace(
-          replace(productPolicyTemplate, '__CONSUMER_NAME__', c.name),
-          '__TOKEN_LIMIT__',
-          (c.?tokensPerMinute ?? 0) > 0
-            ? '<llm-token-limit counter-key="@(context.Subscription.Id)" tokens-per-minute="${c.tokensPerMinute}" estimate-prompt-tokens="false" remaining-tokens-header-name="x-apim-remaining-tokens" />'
-            : ''
+          replace(
+            replace(
+              replace(productPolicyTemplate, '__CONSUMER_NAME__', c.name),
+              '__TOKEN_LIMIT__',
+              (c.?tokensPerMinute ?? 0) > 0
+                ? '<llm-token-limit counter-key="@(context.Subscription.Id)" tokens-per-minute="${c.tokensPerMinute}" estimate-prompt-tokens="false" remaining-tokens-header-name="x-apim-remaining-tokens" />'
+                : ''
+            ),
+            '__CONSUMER_TAGS__',
+            replace(string(union(c.?tags ?? {}, { app: c.name })), '"', '&quot;')
+          ),
+          '__TEAM_MODELS__',
+          replace(c.?teamModels ?? '', '"', '&quot;')
         ),
-        '__CONSUMER_TAGS__',
-        replace(string(union(c.?tags ?? {}, { app: c.name })), '"', '&quot;')
+        '__TEAM_STRICT__',
+        (c.?teamStrict ?? false) ? 'true' : 'false'
       )
     }
   }
